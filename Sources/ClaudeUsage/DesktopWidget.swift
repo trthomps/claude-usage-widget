@@ -32,14 +32,14 @@ final class DesktopWidgetController {
 
     private func build() {
         let hosting = WidgetHostingView(rootView: DesktopWidgetView(store: store, actions: actions))
-        let size = hosting.fittingSize
+        let size = DesktopWidgetView.nativeSize
 
         let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
                             styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false   // la sombra de ventana borderless dibuja el filo oscuro
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
@@ -72,7 +72,7 @@ final class DesktopWidgetController {
     /// Grow or shrink with the content, keeping the top-left corner fixed.
     private func resizeToFit() {
         guard let panel, let hostingView else { return }
-        let size = hostingView.fittingSize
+        let size = DesktopWidgetView.nativeSize
         guard size.width > 0, size.height > 0,
               abs(size.width - panel.frame.width) > 0.5 || abs(size.height - panel.frame.height) > 0.5
         else { return }
@@ -84,10 +84,14 @@ final class DesktopWidgetController {
     }
 
     private static func makeBackground(containing content: NSView, size: NSSize) -> NSView {
-        let radius: CGFloat = 22
+        let radius = WidgetLook.cornerRadius
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: size))
             glass.cornerRadius = radius
+            // Los widgets nativos usan un cristal más transparente y oscurecido que conserva
+            // el color del fondo de pantalla; el .regular por defecto queda gris y lechoso.
+            glass.style = WidgetLook.clearGlass ? .clear : .regular
+            glass.tintColor = NSColor.black.withAlphaComponent(WidgetLook.tintAlpha)
             glass.contentView = content
             return glass
         }
@@ -115,6 +119,27 @@ final class DesktopWidgetController {
     }
 }
 
+/// Medidas para imitar un widget "small" nativo de macOS. Apple no publica las medidas
+/// del escritorio de Mac, así que salen de medir uno nativo en pantalla (~165 pt).
+/// Se pueden afinar sin recompilar, p. ej.:
+///   defaults write io.github.trthomps.claude-usage widgetSide -float 165
+///   defaults write io.github.trthomps.claude-usage widgetCornerRadius -float 26
+///   defaults write io.github.trthomps.claude-usage widgetTintAlpha -float 0.55
+///   defaults write io.github.trthomps.claude-usage widgetClearGlass -bool true
+/// y relanzar la app.
+enum WidgetLook {
+    private static func value(_ key: String, _ fallback: CGFloat) -> CGFloat {
+        let v = UserDefaults.standard.double(forKey: key)
+        return v > 0 ? CGFloat(v) : fallback
+    }
+    static var side: CGFloat { value("widgetSide", 165) }
+    static var cornerRadius: CGFloat { value("widgetCornerRadius", 26) }
+    static var tintAlpha: CGFloat { value("widgetTintAlpha", 0.55) }
+    static var clearGlass: Bool {
+        UserDefaults.standard.object(forKey: "widgetClearGlass") as? Bool ?? true
+    }
+}
+
 /// Lets a drag anywhere on the widget move the window.
 final class WidgetHostingView<Content: View>: NSHostingView<Content> {
     override var mouseDownCanMoveWindow: Bool { true }
@@ -122,6 +147,8 @@ final class WidgetHostingView<Content: View>: NSHostingView<Content> {
 }
 
 struct DesktopWidgetView: View {
+    static var nativeSize: NSSize { NSSize(width: WidgetLook.side, height: WidgetLook.side) }
+
     @ObservedObject var store: UsageStore
     let actions: AppActions
     @AppStorage(PrefKey.colorMode) private var colorMode: ColorMode = .warnings
@@ -129,37 +156,45 @@ struct DesktopWidgetView: View {
     @AppStorage(PrefKey.widgetOnTop) private var onTop = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("Claude")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize()   // nunca partir "Claude" en dos líneas
                 if let plan = store.plan {
                     Text(plan)
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                Spacer(minLength: 12)
+                Spacer(minLength: 4)
                 status
             }
+
+            Spacer(minLength: 0)
 
             let limits = store.effectiveLimits
             if limits.isEmpty {
                 Text(store.error?.title ?? "Loading…")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                    .frame(width: 168, height: 96)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                HStack(alignment: .top, spacing: 10) {
+                HStack(alignment: .top, spacing: 6) {
                     ForEach(limits) { limit in
                         RingGauge(limit: limit, now: store.now,
-                                  color: colorMode.uiColor(for: limit.severity), showPace: showPace)
+                                  color: Self.ringColor(for: limit.severity), showPace: showPace)
                     }
                 }
+                .frame(maxWidth: .infinity)
                 .opacity(store.isStale ? 0.55 : 1)
             }
+
+            Spacer(minLength: 0)
         }
-        .padding(16)
-        .fixedSize()
+        .padding(12)   // en el escritorio de Mac los widgets usan márgenes más pequeños
+        .frame(width: Self.nativeSize.width, height: Self.nativeSize.height)
         .contextMenu {
             Button("Refresh Now") { actions.refresh() }
             Toggle("Keep Above Other Windows", isOn: $onTop)
@@ -167,6 +202,11 @@ struct DesktopWidgetView: View {
             Divider()
             Button("Settings…") { actions.openSettings() }
         }
+    }
+
+    /// Anillos en blanco, como los widgets nativos; solo pasan a rojo al superar el umbral crítico.
+    static func ringColor(for severity: Severity) -> Color {
+        severity >= .critical ? .red : .white
     }
 
     @ViewBuilder
@@ -179,6 +219,8 @@ struct DesktopWidgetView: View {
         } else if let snapshot = store.snapshot {
             Text(Fmt.ago(snapshot.fetchedAt, now: store.now))
                 .font(.system(size: 10))
+                .lineLimit(1)
+                .fixedSize()
                 .foregroundStyle(.tertiary)
         }
     }
@@ -190,8 +232,8 @@ struct RingGauge: View {
     let color: Color
     let showPace: Bool
 
-    private let size: CGFloat = 64
-    private let lineWidth: CGFloat = 7
+    private let size: CGFloat = 56
+    private let lineWidth: CGFloat = 6
 
     var body: some View {
         let fraction = min(max(limit.percent / 100, 0), 1)
@@ -213,7 +255,7 @@ struct RingGauge: View {
                         .rotationEffect(.degrees(pace * 360))
                 }
                 Text(Fmt.percent(limit.percent))
-                    .font(.system(size: 16, weight: .semibold, design: .rounded))
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(limit.severity >= .critical ? color : .primary)
             }
@@ -231,7 +273,7 @@ struct RingGauge: View {
             .monospacedDigit()
             .foregroundStyle(.secondary)
         }
-        .frame(width: 74)
+        .frame(width: 66)
         .help("\(limit.title) · \(Fmt.resetPhrase(limit, now: now))")
     }
 }

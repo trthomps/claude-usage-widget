@@ -53,6 +53,9 @@ struct MenuBarModel: Equatable {
     var state: State = .loading
     var items: [GaugeItem] = []
     var dimmed = false
+    /// The menu bar this item is on isn't the active one (another display has focus).
+    /// System items fade in that case, so ours does too.
+    var inactive = false
     var style: MenuBarStyle = .pills
     var colorMode: ColorMode = .warnings
     var showLabels = false
@@ -136,21 +139,22 @@ enum MenuBarRenderer {
         ceil(layout(model, ctx: nil, x0: 0, midY: 0, palette: nil))
     }
 
-    static func draw(_ model: MenuBarModel, in ctx: CGContext, bounds: CGRect, appearance: NSAppearance) {
+    static func draw(_ model: MenuBarModel, in ctx: CGContext, bounds: CGRect, appearance: NSAppearance,
+                     template: Bool = false) {
         var palette: Palette?
         appearance.performAsCurrentDrawingAppearance {
-            palette = Palette(mode: model.colorMode)
+            palette = Palette(mode: model.colorMode, template: template)
         }
         guard let palette else { return }
         let width = layout(model, ctx: nil, x0: 0, midY: 0, palette: nil)
         let x0 = (bounds.midX - width / 2).rounded()
         ctx.saveGState()
-        if model.dimmed {
-            ctx.setAlpha(0.45)
+        if model.dimmed || model.inactive {
+            ctx.setAlpha(model.dimmed ? 0.45 : 0.5)
             ctx.beginTransparencyLayer(auxiliaryInfo: nil)
         }
         layout(model, ctx: ctx, x0: x0, midY: bounds.midY, palette: palette)
-        if model.dimmed { ctx.endTransparencyLayer() }
+        if model.dimmed || model.inactive { ctx.endTransparencyLayer() }
         ctx.restoreGState()
     }
 
@@ -160,6 +164,26 @@ enum MenuBarRenderer {
             draw(model, in: ctx, bounds: rect, appearance: appearance)
             return true
         }
+    }
+
+    /// True when nothing in the model needs color, so it can be drawn as a template image.
+    /// The system tints and fades template images itself, exactly like its own menu bar icons
+    /// (for example when the menu bar is on a display that doesn't have focus).
+    static func isMonochrome(_ model: MenuBarModel) -> Bool {
+        guard model.state == .data else { return true }
+        return model.items.allSatisfy { model.colorMode.tone(for: $0.severity) == nil }
+    }
+
+    /// Black-and-alpha version of the menu bar item, to be used with `isTemplate = true`.
+    static func templateImage(for model: MenuBarModel, height: CGFloat = 22) -> NSImage {
+        let image = NSImage(size: NSSize(width: width(for: model), height: height), flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            draw(model, in: ctx, bounds: rect, appearance: NSAppearance(named: .aqua) ?? NSApp.effectiveAppearance,
+                 template: true)
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 
     // MARK: - Layout
@@ -400,9 +424,10 @@ struct Palette {
     private let clay: CGColor
 
     /// Call inside `NSAppearance.performAsCurrentDrawingAppearance` so dynamic colors resolve.
-    init(mode: ColorMode) {
+    init(mode: ColorMode, template: Bool = false) {
         self.mode = mode
-        let label = NSColor.labelColor
+        // Template images only use alpha; the system supplies the actual color.
+        let label = template ? NSColor.black : NSColor.labelColor
         fg = label.cgColor
         track = label.withAlphaComponent(0.2).cgColor
         secondary = label.withAlphaComponent(0.6).cgColor
